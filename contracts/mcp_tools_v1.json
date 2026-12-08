@@ -1,7 +1,10 @@
 {
   "contract_name": "doki-rag-mcp-tools",
   "contract_version": "1.0.0",
-  "owner_isolation_rule": "MCP tool inputs MUST NOT accept an untrusted user_id argument from the LLM. Owner identity is resolved strictly from server-side DOKI_RAG_OWNER_ID (or trusted host context).",
+  "owner_isolation_rule": "MCP tool inputs MUST NOT accept an untrusted user_id argument from the LLM. In v0.1, owner identity is resolved strictly from process-level DOKI_RAG_OWNER_ID (single-owner process). streamable-http in v0.1 is restricted to loopback (127.0.0.1) single-owner mode; multi-user HTTP sharing is forbidden without an authenticated trusted-host middleware.",
+  "degraded_response_contract": {
+    "rule": "When status == 'degraded', degraded_reason MUST be a non-null error code from rag_projection_storage_v1.json#error_codes, and all required fields remain present with empty defaults (hits=[], sources=[], chunks=[], generation={}, timing_ms={'total': ...}, total=0, total_chunks=0, summary='')."
+  },
   "tools": [
     {
       "name": "rag_search",
@@ -51,7 +54,7 @@
             "default": 0.7
           },
           "source_ids": {
-            "type": "array",
+            "type": ["array", "null"],
             "items": { "type": "string", "minLength": 1 },
             "maxItems": 200
           }
@@ -59,7 +62,7 @@
       },
       "output_schema": {
         "type": "object",
-        "required": ["status", "query", "hits", "generation", "timing_ms"],
+        "required": ["status", "degraded_reason", "query", "retrieval_query", "hits", "generation", "timing_ms"],
         "properties": {
           "status": { "type": "string", "enum": ["ready", "degraded"] },
           "degraded_reason": { "type": ["string", "null"] },
@@ -73,7 +76,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["chunk_id", "source_id", "index_kind", "position", "score", "text"],
+              "required": ["chunk_id", "source_id", "title", "index_kind", "position", "page", "score", "text", "source_digest"],
               "properties": {
                 "chunk_id": { "type": "string" },
                 "source_id": { "type": "string" },
@@ -126,7 +129,7 @@
       },
       "output_schema": {
         "type": "object",
-        "required": ["status", "total", "sources", "generation"],
+        "required": ["status", "degraded_reason", "total", "sources", "generation"],
         "properties": {
           "status": { "type": "string", "enum": ["ready", "degraded"] },
           "degraded_reason": { "type": ["string", "null"] },
@@ -139,7 +142,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["source_id", "index_kind", "title", "chunk_count"],
+              "required": ["source_id", "index_kind", "title", "chunk_count", "source_digest"],
               "properties": {
                 "source_id": { "type": "string" },
                 "index_kind": { "type": "string", "enum": ["knowledge", "notes"] },
@@ -178,19 +181,19 @@
       },
       "output_schema": {
         "type": "object",
-        "required": ["status", "source_id", "total_chunks", "chunks"],
+        "required": ["status", "degraded_reason", "source_id", "title", "index_kind", "total_chunks", "chunks"],
         "properties": {
           "status": { "type": "string", "enum": ["ready", "degraded"] },
           "degraded_reason": { "type": ["string", "null"] },
           "source_id": { "type": "string" },
-          "title": { "type": "string" },
-          "index_kind": { "type": "string" },
+          "title": { "type": ["string", "null"] },
+          "index_kind": { "type": ["string", "null"], "enum": ["knowledge", "notes", null] },
           "total_chunks": { "type": "integer" },
           "chunks": {
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["chunk_id", "position", "text"],
+              "required": ["chunk_id", "position", "page", "text"],
               "properties": {
                 "chunk_id": { "type": "string" },
                 "position": { "type": "integer" },
@@ -221,7 +224,7 @@
           "include_notes": { "type": "boolean", "default": true },
           "use_bm25": { "type": "boolean", "default": true },
           "source_ids": {
-            "type": "array",
+            "type": ["array", "null"],
             "items": { "type": "string", "minLength": 1 },
             "maxItems": 200
           }
@@ -229,13 +232,30 @@
       },
       "output_schema": {
         "type": "object",
-        "required": ["status", "query", "summary", "hits", "generation"],
+        "required": ["status", "degraded_reason", "query", "summary", "hits", "generation"],
         "properties": {
           "status": { "type": "string", "enum": ["ready", "degraded"] },
           "degraded_reason": { "type": ["string", "null"] },
           "query": { "type": "string" },
           "summary": { "type": "string" },
-          "hits": { "type": "array" },
+          "hits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["chunk_id", "source_id", "title", "index_kind", "position", "page", "score", "text", "source_digest"],
+              "properties": {
+                "chunk_id": { "type": "string" },
+                "source_id": { "type": "string" },
+                "title": { "type": "string" },
+                "index_kind": { "type": "string", "enum": ["knowledge", "notes"] },
+                "position": { "type": "integer" },
+                "page": { "type": "integer" },
+                "score": { "type": "number" },
+                "text": { "type": "string" },
+                "source_digest": { "type": "string" }
+              }
+            }
+          },
           "generation": {
             "type": "object",
             "additionalProperties": { "type": "string" }
@@ -245,7 +265,7 @@
     },
     {
       "name": "rag_status",
-      "description": "Inspect read-only health of MySQL snapshot, Chroma projection collections, active generations, and embedding provider configuration.",
+      "description": "Inspect read-only health of MySQL snapshot, Chroma projection collections, active generations, and embedding provider configuration (secrets redacted).",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -259,7 +279,7 @@
       },
       "output_schema": {
         "type": "object",
-        "required": ["status", "owner_configured", "mysql", "chroma", "embedding", "generations"],
+        "required": ["status", "degraded_reason", "owner_configured", "mysql", "chroma", "embedding", "generations"],
         "properties": {
           "status": { "type": "string", "enum": ["ready", "degraded"] },
           "degraded_reason": { "type": ["string", "null"] },

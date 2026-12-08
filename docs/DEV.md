@@ -107,20 +107,22 @@ doki-rag-mcp/
 ### 5.1 `sql_snapshot.py`（纯只读 MySQL 快照）
 - 严格遵循 [`contracts/rag_projection_storage_v1.json`](../contracts/rag_projection_storage_v1.json)：
   1. 每次读取开启 `START TRANSACTION READ ONLY`（读完即 `COMMIT`/`ROLLBACK` 关闭，绝不持有长事务）。
-  2. 查询 `rag_user_states WHERE user_id = %s`，若不存在或 `status != 'ready'`，抛出 `RagProjectionError("rag_rebuild_in_progress")`。
+  2. 查询 `rag_user_states WHERE user_id = %s`，若不存在、`status != 'ready'` 或 `source_digest IS NULL`，抛出 `RagProjectionError("rag_rebuild_in_progress")`。
   3. 对 `index_kind IN ('knowledge', 'notes')` 查询 `rag_generation_heads`、`rag_generations`、`rag_artifacts`：
-     - 校验 `active_generation_id IS NOT NULL` 且 `staging_generation_id IS NULL`；
-     - 校验 `rag_generations.status == 'ready'` 且 `owner_scope_type == 'user'` 且 `owner_scope_id == owner`；
-     - 校验 `rag_artifacts.cleanup_status == 'retained'`、`receipt IS NOT NULL` 且 `manifest_digest == rag_user_states.source_digest`。
-  4. 提供 `assert_snapshot_current(owner, snapshot)`：在检索结果返回前重新读取 `(revision, query_revision, source_digest, active_generation_ids)`，任一变化即 fail-closed 抛出 `rag_snapshot_changed`。
+     - 校验 `active_generation_id IS NOT NULL` 且 `staging_generation_id IS NULL`（否则抛出 `rag_generation_missing`）；
+     - 校验 `rag_generations.status == 'ready'`、`owner_scope_type == 'user'`、`owner_scope_id == owner`、`index_kind == kind`（否则抛出 `rag_generation_scope_mismatch`）；
+     - 注意：**Chroma 使用的 `generation` 值是 `str(rag_generations.id)`（UUID 字符串）**，而非 `rag_generations.generation`（`BigInteger` 序号）；
+     - 校验 `rag_artifacts.cleanup_status == 'retained'`、非空 `receipt` JSON 对象（否则 `rag_artifact_missing`）且 `manifest_digest == rag_user_states.source_digest`（否则 `rag_artifact_stale`）。
+  4. 提供 `assert_snapshot_current(owner, snapshot)`：在检索结果返回前开启新只读事务重新读取 `rag_user_states (status, revision, query_revision, source_digest)`、`rag_generation_heads (active_generation_id, staging_generation_id, revision)` 与 `rag_artifacts (cleanup_status, manifest_digest)`，任一变化即 fail-closed 抛出 `rag_snapshot_changed`。
 
 ### 5.2 `chroma_reader.py`（严格只读 Chroma 投影读取）
 - 使用 `chromadb.PersistentClient(path=..., settings=Settings(anonymized_telemetry=False))`。
 - **绝不调用 `create_collection` / `get_or_create_collection`**；仅使用 `client.get_collection(name, embedding_function=None)`。
 - 打开集合后校验：
-  - 集合名匹配 `^e5_(knowledge|notes)_[a-f0-9]{32}$`；
-  - 集合 metadata 中 `e5_owner == owner`、`e5_generation == generation`、`e5_kind == kind`。
-- 每条返回切片均校验 `metadata["user_id"] == owner`、`metadata["generation"] == generation`、`metadata["chunk_id"] == id`。
+  - 集合名严格等于 `f"e5_{kind}_{UUID(generation_id).hex}"`（匹配 `^e5_(knowledge|notes)_[a-f0-9]{32}$`）；
+  - 集合 metadata 仅允许精确 4 键 `{"e5_owner": owner, "e5_generation": generation_id, "e5_kind": kind, "e5_format": 1}`（`1` 且非 `bool`）或 legacy 精确 3 键 `{"e5_owner": owner, "e5_generation": generation_id, "e5_kind": kind}`，否则抛出 `chroma_scope_mismatch`。
+- 向量查询必须附加 `where={"$and": [{"user_id": owner}, {"generation": generation_id}]}`，距离转分数公式为 `1.0 / (1.0 + max(0.0, float(distance)))`。
+- 每条返回切片均校验 `metadata["user_id"] == owner`、`metadata["generation"] == generation_id`、`metadata["chunk_id"] == id`、`metadata["index_kind"] == kind`，否则抛出 `chroma_hit_scope_mismatch`。
 - 额外提供：
   - `list_sources(artifacts, kind, keyword, limit)`：聚合返回各文档的 `source_id`、`index_kind`、`title`、`chunk_count`、`source_digest`；
   - `get_source_chunks(artifacts, source_id, index_kind, start_position, limit)`：按 `position` 升序切片返回上下文窗口。
@@ -148,7 +150,7 @@ doki-rag-mcp/
 
 ### 5.5 `server.py` & `cli.py`（FastMCP 服务与双传输）
 - 严格按 [`contracts/mcp_tools_v1.json`](../contracts/mcp_tools_v1.json) 注册 5 个工具并设置 `ToolAnnotations(readOnlyHint=True, destructiveHint=False, ...)`。
-- **Owner 解析**：仅从环境变量 `DOKI_RAG_OWNER_ID`（或未来受信任 HTTP 内部中间件上下文）解析，工具参数签名中**不包含 `user_id`**。
+- **Owner 解析（v0.1 单 Owner 边界）**：严格从进程级环境变量 `DOKI_RAG_OWNER_ID` 解析，工具参数签名中**不包含 `user_id`**；v0.1 的 `streamable-http` 仅限本机回环地址（`127.0.0.1` / `localhost` / `::1`）单 Owner 运行，禁止在无认证中间件时绑定非回环地址或用于多用户共享。
 - CLI 入口 `doki-rag-mcp`：
   - `doki-rag-mcp`（默认 `--transport stdio`）
   - `doki-rag-mcp --transport streamable-http --host 127.0.0.1 --port 18090`
@@ -161,10 +163,10 @@ doki-rag-mcp/
 
 | Workstream | 阶段 / 依赖 | 建议执行角色 | 严格文件白名单 | 唯一完成标准 |
 | --- | --- | --- | --- | --- |
-| **W1：工程骨架与基础类型** | 第 1 步（前置） | 轻量执行 / 主控 | `pyproject.toml`, `.env.example`, `src/doki_rag_mcp/__init__.py`, `src/doki_rag_mcp/config.py`, `src/doki_rag_mcp/errors.py`, `src/doki_rag_mcp/models.py`, `tests/test_contracts.py` | `uv sync --extra dev` 与 `uv run --frozen pytest tests/test_contracts.py` 退出码 `0` |
-| **W2：MySQL 只读快照层** | 第 2 步（与 W3/W4 **并行**） | 主力执行（GPT Astra） | `src/doki_rag_mcp/sql_snapshot.py`, `tests/test_sql_snapshot.py` | `uv run --frozen pytest tests/test_sql_snapshot.py` 退出码 `0`（覆盖 ready / building / stale / scope mismatch / snapshot drift） |
-| **W3：Chroma 只读读取层** | 第 2 步（与 W2/W4 **并行**） | 主力执行（GPT Astra） | `src/doki_rag_mcp/chroma_reader.py`, `tests/test_chroma_reader.py` | `uv run --frozen pytest tests/test_chroma_reader.py` 退出码 `0`（覆盖只读禁写、owner/generation 校验、`list_sources`、`get_source_chunks`） |
-| **W4：Embedding / LLM 客户端与 Reranker** | 第 2 步（与 W2/W3 **并行**） | 轻量执行（DS Harness） | `src/doki_rag_mcp/clients.py`, `src/doki_rag_mcp/reranker.py`, `tests/test_config_and_clients.py` | `uv run --frozen pytest tests/test_config_and_clients.py` 退出码 `0`（覆盖回环 `trust_env=False`、分批、乱序 `index`、拒绝 `bool` index） |
+| **W1：工程骨架与基础类型** | 第 1 步（前置，冻结内部接口基线） | 主控 | `pyproject.toml`, `uv.lock`, `.gitignore`, `.env.example`, `src/doki_rag_mcp/__init__.py`, `src/doki_rag_mcp/config.py`, `src/doki_rag_mcp/errors.py`, `src/doki_rag_mcp/models.py`, `tests/test_contracts.py` | `uv sync --extra dev` 与 `uv run --frozen pytest tests/test_contracts.py` 退出码 `0` |
+| **W2：MySQL 只读快照层** | 第 2 步（与 W3/W4 **并行**） | 主力执行（GPT Astra） | `src/doki_rag_mcp/sql_snapshot.py`, `tests/test_sql_snapshot.py` | `uv run --frozen pytest tests/test_sql_snapshot.py` 退出码 `0`（覆盖 ready / building / stale / scope mismatch / snapshot drift / cleanup_status drift） |
+| **W3：Chroma 只读读取层** | 第 2 步（与 W2/W4 **并行**） | 主力执行（GPT Astra） | `src/doki_rag_mcp/chroma_reader.py`, `tests/test_chroma_reader.py` | `uv run --frozen pytest tests/test_chroma_reader.py` 退出码 `0`（覆盖只读禁写、精确 4/3 键 metadata、owner/generation UUID 校验、`list_sources`、`get_source_chunks`） |
+| **W4：Embedding / LLM 客户端与 Reranker** | 第 2 步（与 W2/W3 **并行**） | 主力/外援执行（GPT Astra / Claude） | `src/doki_rag_mcp/clients.py`, `src/doki_rag_mcp/reranker.py`, `tests/test_config_and_clients.py` | `uv run --frozen pytest tests/test_config_and_clients.py` 退出码 `0`（覆盖回环 `trust_env=False`、分批、乱序 `index`、拒绝 `bool` index） |
 | **W5：混合检索编排 + FastMCP Server + CLI** | 第 3 步（W2/W3/W4 合入后） | 主力执行（GPT Astra） | `src/doki_rag_mcp/retrieval.py`, `src/doki_rag_mcp/server.py`, `src/doki_rag_mcp/cli.py`, `tests/test_retrieval.py`, `tests/test_mcp_server.py` | `uv run --frozen ruff check src tests` 与全量 `uv run --frozen pytest -p no:cacheprovider` 退出码 `0` |
 
 > **审阅门禁**：W1 契约落定后及 W5 合入后，由主控并行拉起 **GPT Astra + Step-5** 进行只读交叉审阅（重点核查：零写操作保证、Owner 越权边界、快照一致性与错误处理）。

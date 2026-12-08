@@ -4,7 +4,13 @@
   "access_mode": "read_only",
   "authority": {
     "control_plane": "Doki-assistant-v2 (FastAPI + MySQL)",
-    "data_plane": "doki-rag-mcp (strictly read-only SELECT + Chroma get_collection)"
+    "data_plane": "doki-rag-mcp (strictly read-only SELECT + Chroma get_collection)",
+    "trust_boundary": "doki-rag-mcp reads ONLY the 5 projection/config tables below plus Chroma collections (never Doki business source tables). Freshness relative to raw documents/notes relies on the control plane updating rag_user_states.source_digest atomically during rebuilds."
+  },
+  "generation_id_mapping": {
+    "chroma_generation_value": "str(rag_generations.id) (canonical 36-char UUID string)",
+    "chroma_collection_locator": "f'e5_{index_kind}_{UUID(rag_generations.id).hex}'",
+    "sequence_number_column": "rag_generations.generation (BigInteger monotonic counter; NOT used as Chroma e5_generation or chunk metadata.generation)"
   },
   "mysql": {
     "required_tables": {
@@ -22,7 +28,19 @@
           "error_code",
           "updated_at"
         ],
-        "ready_condition": "status == 'ready'"
+        "column_types": {
+          "user_id": "uuid_str (NOT NULL)",
+          "status": "enum('building','ready','failed') (NOT NULL)",
+          "revision": "bigint > 0 (NOT NULL)",
+          "query_revision": "bigint > 0 (NOT NULL)",
+          "index_config": "json object (NOT NULL)",
+          "query_config": "json object (NOT NULL)",
+          "job_id": "uuid_str (NULLABLE)",
+          "source_digest": "sha256_hex_64 (NULLABLE; must be non-null when ready)",
+          "error_code": "string (NULLABLE)",
+          "updated_at": "utc_datetime (NOT NULL)"
+        },
+        "ready_condition": "status == 'ready' AND source_digest IS NOT NULL"
       },
       "rag_generation_heads": {
         "unique_key": [
@@ -40,12 +58,22 @@
           "revision",
           "updated_at"
         ],
+        "column_types": {
+          "id": "uuid_str (NOT NULL)",
+          "owner_scope_type": "ascii_string(32) (NOT NULL, expected 'user')",
+          "owner_scope_id": "ascii_string(64) (NOT NULL, equals user UUID)",
+          "index_kind": "ascii_string(64) (NOT NULL, in ['knowledge','notes'])",
+          "active_generation_id": "uuid_str FK->rag_generations.id (NULLABLE)",
+          "staging_generation_id": "uuid_str FK->rag_generations.id (NULLABLE)",
+          "revision": "bigint > 0 (NOT NULL)",
+          "updated_at": "utc_datetime (NOT NULL)"
+        },
         "expected_owner_scope_type": "user",
         "expected_index_kinds": [
           "knowledge",
           "notes"
         ],
-        "ready_condition": "active_generation_id IS NOT NULL AND staging_generation_id IS NULL"
+        "ready_condition": "both knowledge and notes heads exist AND active_generation_id IS NOT NULL AND staging_generation_id IS NULL"
       },
       "rag_generations": {
         "primary_key": "id",
@@ -62,7 +90,20 @@
           "source_revision",
           "ready_at"
         ],
-        "ready_condition": "status == 'ready'"
+        "column_types": {
+          "id": "uuid_str (NOT NULL; used as Chroma e5_generation)",
+          "owner_scope_type": "ascii_string(32) (NOT NULL)",
+          "owner_scope_id": "ascii_string(64) (NOT NULL)",
+          "index_kind": "ascii_string(64) (NOT NULL)",
+          "embedding_fingerprint": "sha256_hex_64 (NOT NULL)",
+          "generation": "bigint (NOT NULL; sequence number only)",
+          "status": "enum('building','ready','failed','retired') (NOT NULL)",
+          "config_json": "json object (NOT NULL)",
+          "config_schema_version": "integer (NOT NULL)",
+          "source_revision": "bigint (NOT NULL)",
+          "ready_at": "utc_datetime (NULLABLE)"
+        },
+        "ready_condition": "status == 'ready' AND owner_scope_type == 'user' AND owner_scope_id == owner AND index_kind == kind"
       },
       "rag_artifacts": {
         "primary_key": "generation_id",
@@ -78,7 +119,19 @@
           "chunk_count",
           "cleanup_status"
         ],
-        "ready_condition": "cleanup_status == 'retained' AND receipt IS NOT NULL"
+        "column_types": {
+          "generation_id": "uuid_str FK->rag_generations.id (NOT NULL)",
+          "collection_name": "string(128) (NOT NULL; matches ^e5_(knowledge|notes)_[a-f0-9]{32}$)",
+          "job_id": "uuid_str (NOT NULL)",
+          "fencing_token": "bigint (NOT NULL)",
+          "manifest": "json (NOT NULL)",
+          "manifest_digest": "sha256_hex_64 (NOT NULL)",
+          "embedding_config": "json object (NOT NULL)",
+          "receipt": "json object (NULLABLE; must be non-empty object when ready with keys dimension, chunk_count, ids_digest, owner_id, generation)",
+          "chunk_count": "integer >= 0 (NOT NULL)",
+          "cleanup_status": "string(16) (NOT NULL; expected 'retained')"
+        },
+        "ready_condition": "cleanup_status == 'retained' AND receipt is non-empty JSON object AND manifest_digest == rag_user_states.source_digest"
       },
       "user_embedding_configs": {
         "lookup_column": "canonical_user_id",
@@ -90,7 +143,8 @@
           "base_url",
           "is_active"
         ],
-        "optional_row": true
+        "optional_row": true,
+        "fallback_rule": "When absent, fall back to server environment embedding configuration."
       }
     }
   },
@@ -104,6 +158,16 @@
       ],
       "optional_keys": {
         "e5_format": 1
+      },
+      "exact_accepted_variants": [
+        ["e5_owner", "e5_generation", "e5_kind", "e5_format"],
+        ["e5_owner", "e5_generation", "e5_kind"]
+      ],
+      "value_rules": {
+        "e5_owner": "equals owner UUID string",
+        "e5_generation": "equals str(rag_generations.id) UUID string",
+        "e5_kind": "equals 'knowledge' or 'notes'",
+        "e5_format": "if present, must equal integer 1 (not bool)"
       }
     },
     "chunk_metadata": {
@@ -119,6 +183,14 @@
         "page"
       ]
     },
+    "distance_to_score": "1.0 / (1.0 + max(0.0, float(distance)))",
+    "query_where_filter": "{\"$and\": [{\"user_id\": owner}, {\"generation\": generation_id}]}",
+    "allowed_operations": [
+      "get_collection",
+      "count",
+      "get",
+      "query"
+    ],
     "forbidden_operations": [
       "create_collection",
       "get_or_create_collection",
@@ -129,9 +201,13 @@
       "delete_collection"
     ]
   },
+  "empty_projection_policy": {
+    "description": "A ready user with zero indexed documents/notes still has rag_user_states.status == 'ready' and both knowledge/notes heads + artifacts with chunk_count == 0 and empty Chroma collections. Queries return status='ready' with empty hits/sources.",
+    "uninitialized_behavior": "Missing rag_user_states or non-ready status returns status='degraded' with degraded_reason='rag_rebuild_in_progress'."
+  },
   "snapshot_consistency": {
-    "before_query": "Read rag_user_states + rag_generation_heads + rag_generations + rag_artifacts in a read-only snapshot; verify status=='ready', manifest_digest==source_digest, and collection scope metadata.",
-    "after_query": "Re-read rag_user_states (revision, query_revision, source_digest) and active_generation_id; fail closed with rag_snapshot_changed if drifted."
+    "before_query": "Open a short START TRANSACTION READ ONLY transaction; read rag_user_states + rag_generation_heads + rag_generations + rag_artifacts for both knowledge and notes; verify status=='ready', source_digest IS NOT NULL, staging_generation_id IS NULL, owner/kind match, cleanup_status=='retained', non-empty receipt, manifest_digest==source_digest, and collection scope metadata.",
+    "after_query": "Open a fresh read-only transaction and re-read rag_user_states (status, revision, query_revision, source_digest), rag_generation_heads (active_generation_id, staging_generation_id, revision), and rag_artifacts (cleanup_status, manifest_digest); fail closed with rag_snapshot_changed if any value drifted."
   },
   "error_codes": [
     "rag_owner_missing",
@@ -144,6 +220,11 @@
     "rag_artifact_stale",
     "rag_embedding_unavailable",
     "rag_embedding_dimension_mismatch",
+    "rag_embedding_changed",
+    "rag_chunk_count_changed",
+    "rag_candidate_invalid",
+    "rag_llm_unavailable",
+    "rag_reranker_unavailable",
     "chroma_path_required",
     "chroma_locator_invalid",
     "chroma_scope_mismatch",
