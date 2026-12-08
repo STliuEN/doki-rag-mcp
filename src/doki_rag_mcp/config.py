@@ -112,12 +112,19 @@ class RagMcpConfig(BaseModel):
 
     def public_embedding_summary(self) -> dict[str, object]:
         """Return redacted embedding config safe for rag_status output."""
-        base_url = self.ollama_base_url if self.embed_model_type == "OLLAMA" else self.embed_base_url
+        raw_url = self.ollama_base_url if self.embed_model_type == "OLLAMA" else self.embed_base_url
+        parsed = urlparse(raw_url.strip())
+        safe_url = (
+            f"{parsed.scheme}://{parsed.hostname}"
+            f"{f':{parsed.port}' if parsed.port is not None else ''}{parsed.path}"
+            if parsed.scheme and parsed.hostname
+            else raw_url
+        )
         return {
             "model_type": self.embed_model_type,
             "model_name": self.embed_model_name,
-            "base_url": base_url,
-            "loopback": is_loopback_url(base_url),
+            "base_url": safe_url,
+            "loopback": is_loopback_url(raw_url),
             "dimensions": self.embed_dimensions,
             "timeout_seconds": self.embed_timeout_seconds,
             "batch_size": self.embed_batch_size,

@@ -11,7 +11,7 @@ from rank_bm25 import BM25Okapi
 from doki_rag_mcp.chroma_reader import ChromaReadOnlyReader
 from doki_rag_mcp.clients import build_chat_client, build_embedding_client
 from doki_rag_mcp.config import RagMcpConfig
-from doki_rag_mcp.errors import RagProjectionError
+from doki_rag_mcp.errors import VALID_ERROR_CODES, RagProjectionError
 from doki_rag_mcp.models import (
     RagGetSourceChunksResponse,
     RagListSourcesResponse,
@@ -279,7 +279,19 @@ class HybridRagService:
                     for kind, item in snapshot.artifacts.items()
                 }
                 chroma = self.chroma_reader.inspect_collections(owner, snapshot.artifacts)
-                chroma["ok"] = all(bool(item.get("available")) for item in chroma.values())
+                chroma_ok = all(bool(item.get("available")) for item in chroma.values())
+                chroma["ok"] = chroma_ok
+                if not chroma_ok:
+                    reason = next(
+                        (
+                            str(item.get("error"))
+                            for item in chroma.values()
+                            if isinstance(item, dict)
+                            and not item.get("available")
+                            and item.get("error") in VALID_ERROR_CODES
+                        ),
+                        "rag_artifact_missing",
+                    )
             else:
                 reason = "rag_sql_unavailable"
         except Exception as exc:
