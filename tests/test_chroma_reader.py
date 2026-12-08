@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import chromadb
 import pytest
+from chromadb.config import Settings
 
 from doki_rag_mcp.chroma_reader import ChromaReadOnlyReader
 from doki_rag_mcp.errors import RagProjectionError
@@ -38,7 +39,10 @@ def create_collection(
     artifact: ArtifactSnapshot,
     metadata: dict[str, object] | None = None,
 ):
-    client = chromadb.PersistentClient(path=str(reader.persist_directory))
+    client = chromadb.PersistentClient(
+        path=str(reader.persist_directory),
+        settings=Settings(anonymized_telemetry=False),
+    )
     collection_metadata = metadata or {
         "e5_owner": OWNER,
         "e5_generation": artifact.generation_id,
