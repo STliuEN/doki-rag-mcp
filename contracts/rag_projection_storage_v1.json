@@ -1,0 +1,154 @@
+{
+  "contract_name": "doki-rag-projection-storage",
+  "contract_version": "1.0.0",
+  "access_mode": "read_only",
+  "authority": {
+    "control_plane": "Doki-assistant-v2 (FastAPI + MySQL)",
+    "data_plane": "doki-rag-mcp (strictly read-only SELECT + Chroma get_collection)"
+  },
+  "mysql": {
+    "required_tables": {
+      "rag_user_states": {
+        "primary_key": "user_id",
+        "columns": [
+          "user_id",
+          "status",
+          "revision",
+          "query_revision",
+          "index_config",
+          "query_config",
+          "job_id",
+          "source_digest",
+          "error_code",
+          "updated_at"
+        ],
+        "ready_condition": "status == 'ready'"
+      },
+      "rag_generation_heads": {
+        "unique_key": [
+          "owner_scope_type",
+          "owner_scope_id",
+          "index_kind"
+        ],
+        "columns": [
+          "id",
+          "owner_scope_type",
+          "owner_scope_id",
+          "index_kind",
+          "active_generation_id",
+          "staging_generation_id",
+          "revision",
+          "updated_at"
+        ],
+        "expected_owner_scope_type": "user",
+        "expected_index_kinds": [
+          "knowledge",
+          "notes"
+        ],
+        "ready_condition": "active_generation_id IS NOT NULL AND staging_generation_id IS NULL"
+      },
+      "rag_generations": {
+        "primary_key": "id",
+        "columns": [
+          "id",
+          "owner_scope_type",
+          "owner_scope_id",
+          "index_kind",
+          "embedding_fingerprint",
+          "generation",
+          "status",
+          "config_json",
+          "config_schema_version",
+          "source_revision",
+          "ready_at"
+        ],
+        "ready_condition": "status == 'ready'"
+      },
+      "rag_artifacts": {
+        "primary_key": "generation_id",
+        "columns": [
+          "generation_id",
+          "collection_name",
+          "job_id",
+          "fencing_token",
+          "manifest",
+          "manifest_digest",
+          "embedding_config",
+          "receipt",
+          "chunk_count",
+          "cleanup_status"
+        ],
+        "ready_condition": "cleanup_status == 'retained' AND receipt IS NOT NULL"
+      },
+      "user_embedding_configs": {
+        "lookup_column": "canonical_user_id",
+        "columns": [
+          "canonical_user_id",
+          "provider",
+          "model_type",
+          "model_name",
+          "base_url",
+          "is_active"
+        ],
+        "optional_row": true
+      }
+    }
+  },
+  "chroma": {
+    "collection_name_pattern": "^e5_(knowledge|notes)_[a-f0-9]{32}$",
+    "collection_metadata": {
+      "required_keys": [
+        "e5_owner",
+        "e5_generation",
+        "e5_kind"
+      ],
+      "optional_keys": {
+        "e5_format": 1
+      }
+    },
+    "chunk_metadata": {
+      "required_keys": [
+        "user_id",
+        "generation",
+        "chunk_id",
+        "source_id",
+        "source_digest",
+        "index_kind",
+        "position",
+        "title",
+        "page"
+      ]
+    },
+    "forbidden_operations": [
+      "create_collection",
+      "get_or_create_collection",
+      "add",
+      "upsert",
+      "update",
+      "delete",
+      "delete_collection"
+    ]
+  },
+  "snapshot_consistency": {
+    "before_query": "Read rag_user_states + rag_generation_heads + rag_generations + rag_artifacts in a read-only snapshot; verify status=='ready', manifest_digest==source_digest, and collection scope metadata.",
+    "after_query": "Re-read rag_user_states (revision, query_revision, source_digest) and active_generation_id; fail closed with rag_snapshot_changed if drifted."
+  },
+  "error_codes": [
+    "rag_owner_missing",
+    "rag_sql_unavailable",
+    "rag_rebuild_in_progress",
+    "rag_config_invalid",
+    "rag_generation_missing",
+    "rag_generation_scope_mismatch",
+    "rag_artifact_missing",
+    "rag_artifact_stale",
+    "rag_embedding_unavailable",
+    "rag_embedding_dimension_mismatch",
+    "chroma_path_required",
+    "chroma_locator_invalid",
+    "chroma_scope_mismatch",
+    "chroma_hit_scope_mismatch",
+    "rag_snapshot_changed",
+    "rag_source_not_found"
+  ]
+}

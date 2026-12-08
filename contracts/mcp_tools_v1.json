@@ -1,0 +1,275 @@
+{
+  "contract_name": "doki-rag-mcp-tools",
+  "contract_version": "1.0.0",
+  "owner_isolation_rule": "MCP tool inputs MUST NOT accept an untrusted user_id argument from the LLM. Owner identity is resolved strictly from server-side DOKI_RAG_OWNER_ID (or trusted host context).",
+  "tools": [
+    {
+      "name": "rag_search",
+      "description": "Hybrid read-only retrieval (vector + optional BM25 / HyDE / Rerank) over the user's Doki knowledge base and notes.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 6
+          },
+          "include_notes": {
+            "type": "boolean",
+            "default": true
+          },
+          "use_bm25": {
+            "type": "boolean",
+            "default": true
+          },
+          "use_hyde": {
+            "type": "boolean",
+            "default": false
+          },
+          "use_rerank": {
+            "type": "boolean",
+            "default": false
+          },
+          "vector_weight": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "default": 0.7
+          },
+          "source_ids": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "maxItems": 200
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["status", "query", "hits", "generation", "timing_ms"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "degraded"] },
+          "degraded_reason": { "type": ["string", "null"] },
+          "query": { "type": "string" },
+          "retrieval_query": { "type": "string" },
+          "generation": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["chunk_id", "source_id", "index_kind", "position", "score", "text"],
+              "properties": {
+                "chunk_id": { "type": "string" },
+                "source_id": { "type": "string" },
+                "title": { "type": "string" },
+                "index_kind": { "type": "string", "enum": ["knowledge", "notes"] },
+                "position": { "type": "integer" },
+                "page": { "type": "integer" },
+                "score": { "type": "number" },
+                "text": { "type": "string" },
+                "source_digest": { "type": "string" }
+              }
+            }
+          },
+          "timing_ms": {
+            "type": "object",
+            "additionalProperties": { "type": "number" }
+          }
+        }
+      }
+    },
+    {
+      "name": "rag_list_sources",
+      "description": "List indexed knowledge documents and notes in the active read-only projection for source discovery and filtering.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["all", "knowledge", "notes"],
+            "default": "all"
+          },
+          "keyword": {
+            "type": ["string", "null"],
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["status", "total", "sources", "generation"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "degraded"] },
+          "degraded_reason": { "type": ["string", "null"] },
+          "total": { "type": "integer" },
+          "generation": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source_id", "index_kind", "title", "chunk_count"],
+              "properties": {
+                "source_id": { "type": "string" },
+                "index_kind": { "type": "string", "enum": ["knowledge", "notes"] },
+                "title": { "type": "string" },
+                "chunk_count": { "type": "integer" },
+                "source_digest": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "rag_get_source_chunks",
+      "description": "Read ordered chunks of a specific indexed source for surrounding context expansion.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_id"],
+        "properties": {
+          "source_id": { "type": "string", "minLength": 1 },
+          "index_kind": {
+            "type": ["string", "null"],
+            "enum": ["knowledge", "notes", null],
+            "default": null
+          },
+          "start_position": { "type": "integer", "minimum": 0, "default": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["status", "source_id", "total_chunks", "chunks"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "degraded"] },
+          "degraded_reason": { "type": ["string", "null"] },
+          "source_id": { "type": "string" },
+          "title": { "type": "string" },
+          "index_kind": { "type": "string" },
+          "total_chunks": { "type": "integer" },
+          "chunks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["chunk_id", "position", "text"],
+              "properties": {
+                "chunk_id": { "type": "string" },
+                "position": { "type": "integer" },
+                "page": { "type": "integer" },
+                "text": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "rag_search_and_summarize",
+      "description": "Run hybrid retrieval and synthesize a citation-grounded summary using the configured OpenAI-compatible or Ollama LLM.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "maxLength": 4000 },
+          "top_k": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6 },
+          "include_notes": { "type": "boolean", "default": true },
+          "use_bm25": { "type": "boolean", "default": true },
+          "source_ids": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "maxItems": 200
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["status", "query", "summary", "hits", "generation"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "degraded"] },
+          "degraded_reason": { "type": ["string", "null"] },
+          "query": { "type": "string" },
+          "summary": { "type": "string" },
+          "hits": { "type": "array" },
+          "generation": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    },
+    {
+      "name": "rag_status",
+      "description": "Inspect read-only health of MySQL snapshot, Chroma projection collections, active generations, and embedding provider configuration.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["status", "owner_configured", "mysql", "chroma", "embedding", "generations"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready", "degraded"] },
+          "degraded_reason": { "type": ["string", "null"] },
+          "owner_configured": { "type": "boolean" },
+          "mysql": { "type": "object" },
+          "chroma": { "type": "object" },
+          "embedding": { "type": "object" },
+          "generations": { "type": "object" }
+        }
+      }
+    }
+  ]
+}
