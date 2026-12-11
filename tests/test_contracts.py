@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from doki_rag_mcp.config import RagMcpConfig, is_loopback_host, is_loopback_url
+from doki_rag_mcp.config import is_loopback_host, is_loopback_url, redact_url
 from doki_rag_mcp.errors import VALID_ERROR_CODES, RagProjectionError
 from doki_rag_mcp.models import (
     RagGetSourceChunksResponse,
@@ -105,13 +105,5 @@ def test_config_loopback_and_redaction() -> None:
     assert is_loopback_url("http://127.0.0.1:8088/v1")
     assert not is_loopback_url("https://api.example.com/v1")
 
-    cfg = RagMcpConfig.from_env(
-        {
-            "DOKI_RAG_OWNER_ID": "11111111-2222-3333-4444-555555555555",
-            "OPENAI_COMPATIBLE_EMBED_API_KEY": "secret-token",
-        },
-        load_dotenv_file=False,
-    )
-    summary = cfg.public_embedding_summary()
-    assert summary["api_key_configured"] is True
-    assert "secret-token" not in json.dumps(summary)
+    assert redact_url("http://user:secret-token@127.0.0.1:11434/base?token=x#frag") == "http://127.0.0.1:11434/base"
+    assert redact_url("not a url") == ""

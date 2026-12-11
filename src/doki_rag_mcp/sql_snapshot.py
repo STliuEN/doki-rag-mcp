@@ -14,6 +14,11 @@ from doki_rag_mcp.config import RagMcpConfig
 from doki_rag_mcp.errors import RagProjectionError
 from doki_rag_mcp.models import ArtifactSnapshot, EmbeddingConfigRecord, UserRagSnapshot
 
+EMBEDDING_CONFIG_QUERY = (
+    "SELECT provider, model_type, model_name, base_url, is_active "
+    "FROM user_embedding_configs WHERE canonical_user_id = %s"
+)
+
 
 class SqlSnapshotReader:
     def __init__(self, config: RagMcpConfig, connection_factory: Callable[[], Any] | None = None) -> None:
@@ -69,6 +74,10 @@ class SqlSnapshotReader:
             raise RagProjectionError("rag_config_invalid", f"Invalid {label}")
         return parsed
 
+    def _embedding_config(self, cursor: Any, owner_id: str) -> EmbeddingConfigRecord | None:
+        row = self._one(cursor, EMBEDDING_CONFIG_QUERY, (owner_id,))
+        return EmbeddingConfigRecord(**row) if row else None
+
     def read_snapshot(self, owner_id: str) -> UserRagSnapshot:
         try:
             with self._transaction() as cursor:
@@ -78,13 +87,7 @@ class SqlSnapshotReader:
                 index_config = self._json_object(state.get("index_config"), "index_config")
                 query_config = self._json_object(state.get("query_config"), "query_config")
 
-                embedding_row = self._one(
-                    cursor,
-                    "SELECT provider, model_type, model_name, base_url, is_active "
-                    "FROM user_embedding_configs WHERE canonical_user_id = %s",
-                    (owner_id,),
-                )
-                embedding_config = EmbeddingConfigRecord(**embedding_row) if embedding_row else None
+                embedding_config = self._embedding_config(cursor, owner_id)
                 artifacts: dict[str, ArtifactSnapshot] = {}
                 for kind in ("knowledge", "notes"):
                     head = self._one(
@@ -110,6 +113,9 @@ class SqlSnapshotReader:
                         or generation.get("index_kind") != kind
                     ):
                         raise RagProjectionError("rag_generation_scope_mismatch")
+                    fingerprint = generation.get("embedding_fingerprint")
+                    if not isinstance(fingerprint, str) or not fingerprint:
+                        raise RagProjectionError("rag_config_invalid", "Missing embedding_fingerprint")
                     artifact = self._one(
                         cursor,
                         "SELECT * FROM rag_artifacts WHERE generation_id = %s",
@@ -136,7 +142,8 @@ class SqlSnapshotReader:
                         head_revision=int(head["revision"]),
                         collection_name=artifact["collection_name"],
                         manifest_digest=artifact["manifest_digest"],
-                        embedding_config=self._json_object(artifact.get("embedding_config", {}), "embedding_config"),
+                        embedding_fingerprint=fingerprint,
+                        embedding_config=self._json_object(artifact.get("embedding_config"), "embedding_config"),
                         receipt=receipt,
                         chunk_count=int(artifact["chunk_count"]),
                         cleanup_status=artifact["cleanup_status"],
@@ -177,6 +184,8 @@ class SqlSnapshotReader:
                         ("source_digest", snapshot.source_digest),
                     )
                 ):
+                    raise RagProjectionError("rag_snapshot_changed")
+                if self._embedding_config(cursor, owner_id) != snapshot.db_embedding_config:
                     raise RagProjectionError("rag_snapshot_changed")
                 for kind, previous in snapshot.artifacts.items():
                     head = self._one(

@@ -3,26 +3,19 @@ from __future__ import annotations
 from uuid import uuid4
 
 import pytest
+from factories import DIMENSION, MODEL_DIGEST, MODEL_NAME, embedding_config, make_artifact
+from factories import make_snapshot as build_snapshot
 
 from doki_rag_mcp.config import RagMcpConfig
 from doki_rag_mcp.errors import RagProjectionError
-from doki_rag_mcp.models import ArtifactSnapshot, Chunk, SearchHit, UserRagSnapshot
+from doki_rag_mcp.models import Chunk, SearchHit, UserRagSnapshot
 from doki_rag_mcp.retrieval import HybridRagService
 
 OWNER = str(uuid4())
 
 
 def make_snapshot(count: int = 2) -> UserRagSnapshot:
-    artifacts = {
-        kind: ArtifactSnapshot(
-            index_kind=kind, generation_id=str(uuid4()), generation_seq=1, head_revision=1,
-            collection_name=f"{kind}-collection", manifest_digest="manifest", chunk_count=count,
-        )
-        for kind in ("knowledge", "notes")
-    }
-    return UserRagSnapshot(
-        owner_id=OWNER, status="ready", revision=1, query_revision=1, source_digest="digest", artifacts=artifacts
-    )
+    return build_snapshot(OWNER, chunk_count=count)
 
 
 def make_hit(text: str, source_id: str = "doc", score: float = 0.5, position: int = 0) -> SearchHit:
@@ -87,12 +80,25 @@ class Chroma:
 
 
 class Embed:
-    def __init__(self) -> None:
+    def __init__(self, vector: list[float] | None = None, verify_error: Exception | None = None) -> None:
+        self.vector = [1.0] * DIMENSION if vector is None else vector
+        self.verify_error = verify_error
         self.queries: list[str] = []
+        self.verified: list[str] = []
+        self.identities: list = []
+
+    def verify_model_digest(self, expected_digest: str) -> None:
+        self.verified.append(expected_digest)
+        if self.verify_error:
+            raise self.verify_error
 
     def embed_query(self, text: str) -> list[float]:
         self.queries.append(text)
-        return [1.0]
+        return self.vector
+
+    def factory(self, identity):
+        self.identities.append(identity)
+        return self
 
 
 class Chat:
@@ -133,7 +139,7 @@ def test_hybrid_fusion_and_deterministic_tie_order(config):
             position=0, title="Doc D", page=1, text="another unrelated phrase",
         ),
     ])
-    service = HybridRagService(config, sql_reader=Sql(), chroma_reader=chroma, embedding_client=Embed())
+    service = HybridRagService(config, sql_reader=Sql(), chroma_reader=chroma, embedding_client_factory=Embed().factory)
     response = service.search("中文检索", top_k=2, vector_weight=0.0)
     assert response.status == "ready"
     assert response.hits[0].score > 0
@@ -147,10 +153,10 @@ def test_empty_index_skips_embedding(config):
     snapshot = make_snapshot(count=0)
     embed = Embed()
     response = HybridRagService(
-        config, sql_reader=Sql(snapshot), chroma_reader=Chroma(), embedding_client=embed
+        config, sql_reader=Sql(snapshot), chroma_reader=Chroma(), embedding_client_factory=embed.factory
     ).search("hello")
     assert response.status == "ready" and response.hits == []
-    assert embed.queries == []
+    assert embed.queries == [] and embed.verified == []
 
 
 def test_hyde_rerank_and_reranker_degradation(config):
@@ -158,7 +164,7 @@ def test_hyde_rerank_and_reranker_degradation(config):
     embed = Embed()
     reranker = type("Reranker", (), {"rerank": lambda self, query, hits: list(reversed(hits))})()
     response = HybridRagService(
-        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client=embed,
+        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=embed.factory,
         chat_client=chat, reranker=reranker,
     ).search("query", use_hyde=True, use_rerank=True, use_bm25=False)
     assert response.status == "ready" and embed.queries == ["hypothetical text"]
@@ -167,14 +173,14 @@ def test_hyde_rerank_and_reranker_degradation(config):
 
     broken = type("Reranker", (), {"rerank": raise_reranker_error})()
     degraded = HybridRagService(
-        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client=Embed(), reranker=broken
+        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=Embed().factory, reranker=broken
     ).search("query", use_rerank=True)
     assert degraded.status == "degraded" and degraded.degraded_reason == "rag_reranker_unavailable"
 
 
 def test_snapshot_drift_fails_closed(config):
     response = HybridRagService(
-        config, sql_reader=Sql(drift=True), chroma_reader=Chroma(), embedding_client=Embed()
+        config, sql_reader=Sql(drift=True), chroma_reader=Chroma(), embedding_client_factory=Embed().factory
     ).search("query", use_bm25=False)
     assert response.status == "degraded" and response.degraded_reason == "rag_snapshot_changed"
     assert response.hits == []
@@ -182,12 +188,96 @@ def test_snapshot_drift_fails_closed(config):
 
 def test_search_and_summarize_ready_and_llm_failure(config):
     service = HybridRagService(
-        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client=Embed(), chat_client=Chat("summary")
+        config, sql_reader=Sql(), chroma_reader=Chroma(),
+        embedding_client_factory=Embed().factory, chat_client=Chat("summary"),
     )
     result = service.search_and_summarize("query", use_bm25=False)
     assert result.status == "ready" and result.summary == "summary"
     broken = Chat(error=RagProjectionError("rag_llm_unavailable"))
     failed = HybridRagService(
-        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client=Embed(), chat_client=broken
+        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=Embed().factory, chat_client=broken
     ).search_and_summarize("query", use_bm25=False)
     assert failed.status == "degraded" and failed.degraded_reason == "rag_llm_unavailable"
+
+
+def test_query_embedding_uses_recorded_identity_and_live_digest(config):
+    embed = Embed()
+    response = HybridRagService(
+        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=embed.factory
+    ).search("query", use_bm25=False)
+    assert response.status == "ready"
+    assert [identity.model_name for identity in embed.identities] == [MODEL_NAME]
+    assert embed.verified == [MODEL_DIGEST]
+
+
+def test_embedding_client_is_reused_but_digest_checked_every_query(config):
+    embed = Embed()
+    service = HybridRagService(config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=embed.factory)
+    service.search("first", use_bm25=False)
+    service.search("second", use_bm25=False)
+    assert len(embed.identities) == 1
+    assert embed.verified == [MODEL_DIGEST, MODEL_DIGEST]
+
+
+@pytest.mark.parametrize("code", ["rag_embedding_changed", "rag_embedding_unavailable"])
+def test_live_identity_failure_fails_closed_before_vector_query(config, code):
+    chroma = Chroma()
+    embed = Embed(verify_error=RagProjectionError(code))
+    response = HybridRagService(
+        config, sql_reader=Sql(), chroma_reader=chroma, embedding_client_factory=embed.factory
+    ).search("query")
+    assert response.status == "degraded" and response.degraded_reason == code
+    assert embed.queries == [] and chroma.queries == 0
+
+
+def test_query_vector_length_must_match_recorded_dimension(config):
+    chroma = Chroma()
+    response = HybridRagService(
+        config, sql_reader=Sql(), chroma_reader=chroma, embedding_client_factory=Embed(vector=[1.0]).factory
+    ).search("query")
+    assert response.status == "degraded" and response.degraded_reason == "rag_embedding_dimension_mismatch"
+    assert chroma.queries == 0
+
+
+def test_inconsistent_records_fail_closed_even_for_empty_index(config):
+    snapshot = build_snapshot(OWNER, chunk_count=0, knowledge=make_artifact(
+        "knowledge", chunk_count=0, config=embedding_config(model_name="other"),
+    ))
+    embed = Embed()
+    response = HybridRagService(
+        config, sql_reader=Sql(snapshot), chroma_reader=Chroma(), embedding_client_factory=embed.factory
+    ).search("query")
+    assert response.status == "degraded" and response.degraded_reason == "rag_embedding_changed"
+    assert embed.identities == []
+
+
+def test_status_reports_recorded_identity_and_live_check(config):
+    embed = Embed()
+    status = HybridRagService(
+        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=embed.factory
+    ).status()
+    assert status.status == "ready"
+    assert status.embedding["model_name"] == MODEL_NAME
+    assert status.embedding["model_digest"] == MODEL_DIGEST
+    assert status.embedding["dimension"] == DIMENSION
+    assert status.embedding["identity_check"] == "passed"
+    assert embed.verified == [MODEL_DIGEST]
+
+
+def test_status_degrades_on_live_identity_failure(config):
+    embed = Embed(verify_error=RagProjectionError("rag_embedding_unavailable"))
+    status = HybridRagService(
+        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client_factory=embed.factory
+    ).status()
+    assert status.status == "degraded" and status.degraded_reason == "rag_embedding_unavailable"
+    assert status.embedding["identity_check"] == "rag_embedding_unavailable"
+
+
+def test_status_skips_live_check_for_empty_index(config):
+    embed = Embed()
+    status = HybridRagService(
+        config, sql_reader=Sql(make_snapshot(count=0)), chroma_reader=Chroma(), embedding_client_factory=embed.factory
+    ).status()
+    assert status.status == "ready"
+    assert status.embedding["identity_check"] == "skipped_empty_index"
+    assert embed.identities == []

@@ -5,10 +5,10 @@ import json
 from uuid import uuid4
 
 import pytest
+from factories import make_snapshot
 
 from doki_rag_mcp.cli import main
 from doki_rag_mcp.config import RagMcpConfig
-from doki_rag_mcp.models import ArtifactSnapshot, UserRagSnapshot
 from doki_rag_mcp.retrieval import HybridRagService
 from doki_rag_mcp.server import create_mcp_server
 
@@ -17,13 +17,7 @@ OWNER = str(uuid4())
 
 class Sql:
     def __init__(self):
-        self.snapshot = UserRagSnapshot(
-            owner_id=OWNER, status="ready", revision=1, query_revision=1, source_digest="d",
-            artifacts={kind: ArtifactSnapshot(
-                index_kind=kind, generation_id=str(uuid4()), generation_seq=1, head_revision=1,
-                collection_name=f"{kind}-collection", manifest_digest="d", chunk_count=0,
-            ) for kind in ("knowledge", "notes")},
-        )
+        self.snapshot = make_snapshot(OWNER, chunk_count=0)
 
     def read_snapshot(self, owner):
         return self.snapshot
@@ -47,6 +41,9 @@ class Chroma:
 
 
 class Embed:
+    def verify_model_digest(self, expected_digest):
+        raise AssertionError("empty fixture should not check the embedding model")
+
     def embed_query(self, query):
         raise AssertionError("empty fixture should not embed")
 
@@ -60,7 +57,8 @@ class Chat:
 def mcp_server():
     config = RagMcpConfig(owner_id=OWNER)
     service = HybridRagService(
-        config, sql_reader=Sql(), chroma_reader=Chroma(), embedding_client=Embed(), chat_client=Chat()
+        config, sql_reader=Sql(), chroma_reader=Chroma(),
+        embedding_client_factory=lambda identity: Embed(), chat_client=Chat(),
     )
     return create_mcp_server(config, service=service)
 
