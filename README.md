@@ -14,7 +14,8 @@ flowchart LR
   HARNESS["任意 Agent Harness<br/>(Doki / Codex / Claude / DSH / Antigravity)"] -->|"MCP (stdio / streamable-http)"| MCP["doki-rag-mcp"]
   MCP -->|"纯 SELECT 快照校验"| SQL[("MySQL 8.0<br/>Doki 业务权威")]
   MCP -->|"只读 get_collection"| CHROMA[("ChromaDB<br/>owner 隔离投影")]
-  MCP -->|"OPENAI_COMPATIBLE (回环绕过代理)"| EMB["Embedding / LLM 网关<br/>(支持本地按需唤醒)"]
+  MCP -->|"查询向量（按建库记录的模型与 digest）"| EMB["Ollama Embedding"]
+  MCP -.->|"可选 HyDE / 摘要"| LLM["OpenAI 兼容 LLM 网关<br/>(支持本地按需唤醒)"]
 ```
 
 ## 核心工具（v1，全部只读免确认）
@@ -25,7 +26,7 @@ flowchart LR
 | `rag_list_sources` | 列出当前活跃投影下已索引的知识文档与笔记清单 |
 | `rag_get_source_chunks` | 按 `source_id` + `position` 连续展开切片上下文 |
 | `rag_search_and_summarize` | 在检索基础上按需生成带来源引用的摘要 |
-| `rag_status` | 只读自检 MySQL、Chroma、活跃 generation、Embedding 连通性与切片统计 |
+| `rag_status` | 只读自检 MySQL、Chroma、活跃 generation、Embedding 身份校验与切片统计 |
 
 ## 文档导航
 
