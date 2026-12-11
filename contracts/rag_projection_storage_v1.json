@@ -1,6 +1,6 @@
 {
   "contract_name": "doki-rag-projection-storage",
-  "contract_version": "1.0.0",
+  "contract_version": "1.1.0",
   "access_mode": "read_only",
   "authority": {
     "control_plane": "Doki-assistant-v2 (FastAPI + MySQL)",
@@ -95,7 +95,7 @@
           "owner_scope_type": "ascii_string(32) (NOT NULL)",
           "owner_scope_id": "ascii_string(64) (NOT NULL)",
           "index_kind": "ascii_string(64) (NOT NULL)",
-          "embedding_fingerprint": "sha256_hex_64 (NOT NULL)",
+          "embedding_fingerprint": "sha256_hex_64 (NOT NULL; equals query_embedding.fingerprint of rag_artifacts.embedding_config)",
           "generation": "bigint (NOT NULL; sequence number only)",
           "status": "enum('building','ready','failed','retired') (NOT NULL)",
           "config_json": "json object (NOT NULL)",
@@ -126,8 +126,8 @@
           "fencing_token": "bigint (NOT NULL)",
           "manifest": "json (NOT NULL)",
           "manifest_digest": "sha256_hex_64 (NOT NULL)",
-          "embedding_config": "json object (NOT NULL)",
-          "receipt": "json object (NULLABLE; must be non-empty object when ready with keys dimension, chunk_count, ids_digest, owner_id, generation)",
+          "embedding_config": "json object (NOT NULL; exactly the keys in query_embedding.embedding_config_keys)",
+          "receipt": "json object (NULLABLE; must be non-empty object when ready with keys dimension, chunk_count, ids_digest, owner_id, generation; dimension equals embedding_config.dimension; optional embedding_config equals rag_artifacts.embedding_config)",
           "chunk_count": "integer >= 0 (NOT NULL)",
           "cleanup_status": "string(16) (NOT NULL; expected 'retained')"
         },
@@ -144,7 +144,8 @@
           "is_active"
         ],
         "optional_row": true,
-        "fallback_rule": "When absent, fall back to server environment embedding configuration."
+        "fallback_rule": "Control plane only: when absent, Doki builds with its server environment embedding configuration. The read side never falls back to its own environment.",
+        "read_side_rule": "Drift detection only. When the row exists, provider, model_type, model_name, and base_url must equal the active rag_artifacts.embedding_config exactly; otherwise a rebuild is pending and queries fail with rag_embedding_changed."
       }
     }
   },
@@ -205,9 +206,73 @@
     "description": "A ready user with zero indexed documents/notes still has rag_user_states.status == 'ready' and both knowledge/notes heads + artifacts with chunk_count == 0 and empty Chroma collections. Queries return status='ready' with empty hits/sources.",
     "uninitialized_behavior": "Missing rag_user_states or non-ready status returns status='degraded' with degraded_reason='rag_rebuild_in_progress'."
   },
+  "query_embedding": {
+    "authority": "The active generations' rag_artifacts.embedding_config is the only source of the query embedding provider, model, base URL, and dimension. The read side MUST NOT derive any of them from its own environment variables.",
+    "embedding_config_keys": [
+      "provider",
+      "model_type",
+      "model_name",
+      "base_url",
+      "model_digest",
+      "dimension",
+      "normalization",
+      "preprocessing"
+    ],
+    "value_types": {
+      "provider": "non-empty string",
+      "model_type": "non-empty string",
+      "model_name": "non-empty string (Ollama model name used for /api/embed)",
+      "base_url": "non-empty string (Ollama base URL)",
+      "model_digest": "non-empty string (digest reported by Ollama /api/tags at build time)",
+      "dimension": "integer > 0 (not bool)",
+      "normalization": "non-empty string",
+      "preprocessing": "non-empty string"
+    },
+    "supported_values": {
+      "provider": ["ollama"],
+      "model_type": ["ollama"],
+      "normalization": ["provider_default"],
+      "preprocessing": ["e5-text-v1"]
+    },
+    "value_semantics": {
+      "provider_and_model_type": "compared case-insensitively against supported_values",
+      "provider_default": "vectors are used exactly as returned by the provider",
+      "e5-text-v1": "raw text is embedded with no prefix or transformation"
+    },
+    "fingerprint": {
+      "algorithm": "sha256 hex digest of json.dumps(embedding_config, sort_keys=True, ensure_ascii=False, separators=(',', ':')) encoded as UTF-8",
+      "stored_in": "rag_generations.embedding_fingerprint",
+      "test_vector": {
+        "embedding_config": {
+          "provider": "ollama",
+          "model_type": "ollama",
+          "model_name": "测试-embedding:0.6b",
+          "base_url": "http://127.0.0.1:11434",
+          "model_digest": "ac6da0dfba84d5a2b8bd6a3bbe1a6e8c5d1f0e9b7a4c3d2e1f0a9b8c7d6e5f4a",
+          "dimension": 1024,
+          "normalization": "provider_default",
+          "preprocessing": "e5-text-v1"
+        },
+        "fingerprint": "8d3ee7530b921dbf8cdb076b63ca83c9aefbe9be510d9f38326940c4ae9fa7a5"
+      }
+    },
+    "read_side_checks": [
+      {"rule": "For each active artifact, fingerprint(rag_artifacts.embedding_config) equals rag_generations.embedding_fingerprint.", "error_code": "rag_embedding_changed"},
+      {"rule": "The knowledge and notes artifacts have the same fingerprint.", "error_code": "rag_embedding_changed"},
+      {"rule": "embedding_config has exactly embedding_config_keys and matches value_types.", "error_code": "rag_config_invalid"},
+      {"rule": "provider, model_type, normalization, and preprocessing are in supported_values.", "error_code": "rag_embedding_unavailable"},
+      {"rule": "receipt.dimension is a positive integer.", "error_code": "rag_artifact_missing"},
+      {"rule": "receipt.dimension equals embedding_config.dimension.", "error_code": "rag_embedding_dimension_mismatch"},
+      {"rule": "receipt.embedding_config, when present, equals rag_artifacts.embedding_config.", "error_code": "rag_embedding_changed"},
+      {"rule": "When a user_embedding_configs row exists, it satisfies user_embedding_configs.read_side_rule.", "error_code": "rag_embedding_changed"},
+      {"rule": "Only when a searched artifact has chunk_count > 0: GET {base_url}/api/tags lists model_name or model_name + ':latest'.", "error_code": "rag_embedding_unavailable"},
+      {"rule": "Only when a searched artifact has chunk_count > 0: that model's digest equals model_digest.", "error_code": "rag_embedding_changed"},
+      {"rule": "The query vector length equals dimension.", "error_code": "rag_embedding_dimension_mismatch"}
+    ]
+  },
   "snapshot_consistency": {
-    "before_query": "Open a short START TRANSACTION READ ONLY transaction; read rag_user_states + rag_generation_heads + rag_generations + rag_artifacts for both knowledge and notes; verify status=='ready', source_digest IS NOT NULL, staging_generation_id IS NULL, owner/kind match, cleanup_status=='retained', non-empty receipt, manifest_digest==source_digest, and collection scope metadata.",
-    "after_query": "Open a fresh read-only transaction and re-read rag_user_states (status, revision, query_revision, source_digest), rag_generation_heads (active_generation_id, staging_generation_id, revision), and rag_artifacts (cleanup_status, manifest_digest); fail closed with rag_snapshot_changed if any value drifted."
+    "before_query": "Open a short START TRANSACTION READ ONLY transaction; read rag_user_states + user_embedding_configs + rag_generation_heads + rag_generations + rag_artifacts for both knowledge and notes; verify status=='ready', source_digest IS NOT NULL, staging_generation_id IS NULL, owner/kind match, cleanup_status=='retained', non-empty receipt, manifest_digest==source_digest, non-empty embedding_fingerprint, and collection scope metadata.",
+    "after_query": "Open a fresh read-only transaction and re-read rag_user_states (status, revision, query_revision, source_digest), user_embedding_configs (provider, model_type, model_name, base_url, is_active), rag_generation_heads (active_generation_id, staging_generation_id, revision), and rag_artifacts (cleanup_status, manifest_digest); fail closed with rag_snapshot_changed if any value drifted."
   },
   "error_codes": [
     "rag_owner_missing",
