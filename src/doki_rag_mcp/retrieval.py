@@ -3,16 +3,18 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from rank_bm25 import BM25Okapi
 
 from doki_rag_mcp.chroma_reader import ChromaReadOnlyReader
-from doki_rag_mcp.clients import build_chat_client, build_embedding_client
-from doki_rag_mcp.config import RagMcpConfig
+from doki_rag_mcp.clients import EmbeddingClient, build_chat_client, build_embedding_client
+from doki_rag_mcp.config import RagMcpConfig, is_loopback_url, redact_url
+from doki_rag_mcp.embedding_identity import resolve_embedding_identity
 from doki_rag_mcp.errors import VALID_ERROR_CODES, RagProjectionError
 from doki_rag_mcp.models import (
+    EmbeddingIdentity,
     RagGetSourceChunksResponse,
     RagListSourcesResponse,
     RagSearchAndSummarizeResponse,
@@ -44,16 +46,35 @@ class HybridRagService:
         *,
         sql_reader: Any | None = None,
         chroma_reader: Any | None = None,
-        embedding_client: Any | None = None,
+        embedding_client_factory: Callable[[EmbeddingIdentity], EmbeddingClient] | None = None,
         chat_client: Any | None = None,
         reranker: Any | None = None,
     ) -> None:
         self.config = config
         self.sql_reader = sql_reader or SqlSnapshotReader(config)
         self.chroma_reader = chroma_reader or ChromaReadOnlyReader(config)
-        self.embedding_client = embedding_client or build_embedding_client(config)
+        self.embedding_client_factory = embedding_client_factory or (
+            lambda identity: build_embedding_client(identity, timeout_seconds=config.embed_timeout_seconds)
+        )
+        self._embedding_clients: dict[EmbeddingIdentity, EmbeddingClient] = {}
         self.chat_client = chat_client or build_chat_client(config)
         self.reranker = reranker or LocalCrossEncoderReranker(config.reranker_model_path)
+
+    def _embedding_client(self, identity: EmbeddingIdentity) -> EmbeddingClient:
+        client = self._embedding_clients.get(identity)
+        if client is None:
+            client = self.embedding_client_factory(identity)
+            self._embedding_clients[identity] = client
+        return client
+
+    def _embed_query(self, identity: EmbeddingIdentity, text: str) -> list[float]:
+        client = self._embedding_client(identity)
+        # Re-checked on every query so a re-pulled or replaced model with the same name fails closed.
+        client.verify_model_digest(identity.model_digest)
+        vector = client.embed_query(text)
+        if len(vector) != identity.dimension:
+            raise RagProjectionError("rag_embedding_dimension_mismatch", "Query vector length differs from dimension")
+        return vector
 
     @staticmethod
     def _reason(error: Exception) -> str:
@@ -102,6 +123,7 @@ class HybridRagService:
             phase = time.perf_counter()
             snapshot = self.sql_reader.read_snapshot(owner)
             timings["snapshot"] = (time.perf_counter() - phase) * 1000
+            identity = resolve_embedding_identity(snapshot)
             targets = self._candidates(snapshot, include_notes)
             if use_hyde:
                 phase = time.perf_counter()
@@ -122,7 +144,7 @@ class HybridRagService:
                     generation=snapshot.generation_map(), hits=[], timing_ms=self._valid_timing(timings)
                 )
             phase = time.perf_counter()
-            embedding = self.embedding_client.embed_query(retrieval_query)
+            embedding = self._embed_query(identity, retrieval_query)
             timings["embed"] = (time.perf_counter() - phase) * 1000
             phase = time.perf_counter()
             hits: list[SearchHit] = []
@@ -259,6 +281,7 @@ class HybridRagService:
         mysql: dict[str, Any] = {"ok": False}
         chroma: dict[str, Any] = {"ok": False}
         generations: dict[str, Any] = {}
+        embedding: dict[str, Any] = {}
         reason = None
         try:
             owner = self.config.require_owner_id()
@@ -292,6 +315,8 @@ class HybridRagService:
                         ),
                         "rag_artifact_missing",
                     )
+                embedding, embedding_reason = self._embedding_status(snapshot)
+                reason = reason or embedding_reason
             else:
                 reason = "rag_sql_unavailable"
         except Exception as exc:
@@ -299,5 +324,27 @@ class HybridRagService:
         return RagStatusResponse(
             status="ready" if reason is None else "degraded", degraded_reason=reason,
             owner_configured=configured, mysql=mysql, chroma=chroma,
-            embedding=self.config.public_embedding_summary(), generations=generations,
+            embedding=embedding, generations=generations,
         )
+
+    def _embedding_status(self, snapshot: UserRagSnapshot) -> tuple[dict[str, Any], str | None]:
+        try:
+            identity = resolve_embedding_identity(snapshot)
+        except RagProjectionError as exc:
+            return {"identity_check": exc.code}, exc.code
+        summary: dict[str, Any] = {
+            "provider": identity.provider,
+            "model_type": identity.model_type,
+            "model_name": identity.model_name,
+            "base_url": redact_url(identity.base_url),
+            "loopback": is_loopback_url(identity.base_url),
+            "model_digest": identity.model_digest,
+            "dimension": identity.dimension,
+        }
+        if not any(artifact.chunk_count > 0 for artifact in snapshot.artifacts.values()):
+            return {**summary, "identity_check": "skipped_empty_index"}, None
+        try:
+            self._embedding_client(identity).verify_model_digest(identity.model_digest)
+        except RagProjectionError as exc:
+            return {**summary, "identity_check": exc.code}, exc.code
+        return {**summary, "identity_check": "passed"}, None
