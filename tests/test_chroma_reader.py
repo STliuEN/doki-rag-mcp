@@ -8,8 +8,10 @@ from uuid import uuid4
 import chromadb
 import pytest
 from chromadb.config import Settings
+from factories import embedding_config
 
 from doki_rag_mcp.chroma_reader import ChromaReadOnlyReader
+from doki_rag_mcp.embedding_identity import embedding_fingerprint
 from doki_rag_mcp.errors import RagProjectionError
 from doki_rag_mcp.models import ArtifactSnapshot
 
@@ -25,6 +27,8 @@ def make_artifact(kind: str = "knowledge", generation: str = GENERATION, chunk_c
         head_revision=1,
         collection_name=ChromaReadOnlyReader.expected_collection_name(kind, generation),
         manifest_digest="digest",
+        embedding_fingerprint=embedding_fingerprint(embedding_config()),
+        embedding_config=embedding_config(),
         receipt={"dimension": 3},
         chunk_count=chunk_count,
     )

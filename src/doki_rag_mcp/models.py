@@ -21,10 +21,26 @@ class ArtifactSnapshot(BaseModel):
     head_revision: int
     collection_name: str
     manifest_digest: str
-    embedding_config: dict[str, Any] = Field(default_factory=dict)
+    embedding_fingerprint: str = Field(min_length=1)  # rag_generations.embedding_fingerprint
+    embedding_config: dict[str, Any]  # rag_artifacts.embedding_config recorded at build time
     receipt: dict[str, Any] = Field(default_factory=dict)
     chunk_count: int = Field(ge=0)
     cleanup_status: str = "retained"
+
+
+class EmbeddingIdentity(BaseModel):
+    """Query embedding identity recorded by the control plane (contract query_embedding.embedding_config_keys)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    provider: str = Field(min_length=1)
+    model_type: str = Field(min_length=1)
+    model_name: str = Field(min_length=1)
+    base_url: str = Field(min_length=1)
+    model_digest: str = Field(min_length=1)
+    dimension: int = Field(gt=0)
+    normalization: str = Field(min_length=1)
+    preprocessing: str = Field(min_length=1)
 
 
 class EmbeddingConfigRecord(BaseModel):

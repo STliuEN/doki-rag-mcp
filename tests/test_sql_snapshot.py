@@ -1,11 +1,14 @@
+import json
 import re
 from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from factories import embedding_config, user_embedding_row
 
 from doki_rag_mcp.config import RagMcpConfig
+from doki_rag_mcp.embedding_identity import embedding_fingerprint
 from doki_rag_mcp.errors import RagProjectionError
 from doki_rag_mcp.sql_snapshot import SqlSnapshotReader
 
@@ -36,16 +39,19 @@ def database():
             "owner_scope_type": "user",
             "owner_scope_id": OWNER,
             "index_kind": kind,
+            "embedding_fingerprint": embedding_fingerprint(embedding_config()),
         }
         artifacts[generation_id] = {
             "cleanup_status": "retained",
             "manifest_digest": DIGEST,
             "receipt": '{"chunk_count": 0}',
             "collection_name": f"e5_{kind}_{uuid4().hex}",
-            "embedding_config": {},
+            "embedding_config": json.dumps(embedding_config()),
             "chunk_count": 0,
         }
-    return {"state": states, "heads": heads, "generations": generations, "artifacts": artifacts}
+    return {
+        "state": states, "heads": heads, "generations": generations, "artifacts": artifacts, "embedding_row": None,
+    }
 
 
 class FakeCursor:
@@ -60,7 +66,7 @@ class FakeCursor:
         elif "FROM rag_user_states" in query:
             self.result = deepcopy(self.db["state"])
         elif "FROM user_embedding_configs" in query:
-            self.result = None
+            self.result = deepcopy(self.db["embedding_row"])
         elif "FROM rag_generation_heads" in query:
             self.result = deepcopy(self.db["heads"].get(params[-1]))
         elif "FROM rag_generations" in query:
@@ -126,6 +132,9 @@ def test_read_snapshot_ready_json_uuid_and_sequence():
     for kind, artifact in snapshot.artifacts.items():
         assert artifact.generation_id == db["heads"][kind]["active_generation_id"]
         assert artifact.generation_seq == 1234567890123
+        assert artifact.embedding_config == embedding_config()
+        assert artifact.embedding_fingerprint == embedding_fingerprint(embedding_config())
+    assert snapshot.db_embedding_config is None
     assert connections[0].rolled_back and connections[0].closed
 
 
@@ -142,6 +151,10 @@ def test_read_snapshot_ready_json_uuid_and_sequence():
         (lambda db: db["artifacts"].pop(db["heads"]["knowledge"]["active_generation_id"]), "rag_artifact_missing"),
         (lambda db: mutate_artifact(db, receipt="{}"), "rag_artifact_missing"),
         (lambda db: mutate_artifact(db, manifest_digest="b" * 64), "rag_artifact_stale"),
+        (lambda db: mutate_generation(db, embedding_fingerprint=None), "rag_config_invalid"),
+        (lambda db: mutate_generation(db, embedding_fingerprint=""), "rag_config_invalid"),
+        (lambda db: mutate_artifact(db, embedding_config=None), "rag_config_invalid"),
+        (lambda db: mutate_artifact(db, embedding_config="[]"), "rag_config_invalid"),
     ],
 )
 def test_read_snapshot_fails_closed(mutation, code):
@@ -178,3 +191,35 @@ def test_invalid_config_json_is_rejected(value):
     db["state"]["index_config"] = value
     reader, _ = reader_for(db)
     expect_error(reader, "rag_config_invalid")
+
+
+def embedding_row(**overrides):
+    return {**user_embedding_row(**overrides).model_dump()}
+
+
+def test_read_snapshot_includes_user_embedding_row():
+    db = database()
+    db["embedding_row"] = embedding_row()
+    reader, _ = reader_for(db)
+    assert reader.read_snapshot(OWNER).db_embedding_config == user_embedding_row()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(None, embedding_row()), (embedding_row(), None), (embedding_row(), embedding_row(model_name="bge-m3"))],
+)
+def test_assert_snapshot_current_detects_user_embedding_drift(before, after):
+    db = database()
+    db["embedding_row"] = before
+    reader, _ = reader_for(db)
+    snapshot = reader.read_snapshot(OWNER)
+    db["embedding_row"] = after
+    with pytest.raises(RagProjectionError, match="rag_snapshot_changed"):
+        reader.assert_snapshot_current(OWNER, snapshot)
+
+
+def test_assert_snapshot_current_accepts_unchanged_user_embedding_row():
+    db = database()
+    db["embedding_row"] = embedding_row()
+    reader, _ = reader_for(db)
+    reader.assert_snapshot_current(OWNER, reader.read_snapshot(OWNER))

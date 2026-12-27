@@ -1,15 +1,13 @@
-﻿import json
+import json
 
 import httpx
 import pytest
+from factories import BASE_URL, MODEL_NAME, embedding_config
 
-from doki_rag_mcp.clients import (
-    OllamaEmbeddingClient,
-    OpenAICompatibleChatClient,
-    OpenAICompatibleEmbeddingClient,
-)
+from doki_rag_mcp.clients import OllamaEmbeddingClient, OpenAICompatibleChatClient, build_embedding_client
+from doki_rag_mcp.config import RagMcpConfig
 from doki_rag_mcp.errors import RagProjectionError
-from doki_rag_mcp.models import SearchHit
+from doki_rag_mcp.models import EmbeddingIdentity, SearchHit
 from doki_rag_mcp.reranker import LocalCrossEncoderReranker
 
 
@@ -18,56 +16,84 @@ def response(request, payload, status=200):
 
 
 def test_loopback_disables_proxy_and_external_url_keeps_it():
-    local = OpenAICompatibleEmbeddingClient(
-        "http://localhost/v1", "m", transport=httpx.MockTransport(lambda r: response(r, {"data": []}))
+    local = OllamaEmbeddingClient(
+        "http://localhost:11434", "m", transport=httpx.MockTransport(lambda r: response(r, {"embeddings": []}))
     )
-    remote = OpenAICompatibleEmbeddingClient(
-        "https://example.test/v1", "m", transport=httpx.MockTransport(lambda r: response(r, {"data": []}))
+    remote = OllamaEmbeddingClient(
+        "https://example.test", "m", transport=httpx.MockTransport(lambda r: response(r, {"embeddings": []}))
     )
     assert local.http._trust_env is False
     assert remote.http._trust_env is True
 
 
-def test_openai_embedding_batches_sorts_and_omits_empty_auth():
+def test_config_ignores_legacy_embedding_environment():
+    config = RagMcpConfig.from_env(
+        {
+            "EMBED_MODEL_TYPE": "OPENAI_COMPATIBLE",
+            "OPENAI_COMPATIBLE_EMBED_MODEL_NAME": "Qwen3-Embedding-0.6B",
+            "OLLAMA_BASE_URL": "http://elsewhere:11434",
+            "DOKI_RAG_EMBED_TIMEOUT_SECONDS": "7",
+            "OPENAI_COMPATIBLE_TIMEOUT_SECONDS": "9",
+        },
+        load_dotenv_file=False,
+    )
+    assert config.embed_timeout_seconds == 7.0
+    assert config.llm_timeout_seconds == 9.0
+    assert not {name for name in RagMcpConfig.model_fields if name.startswith("embed_")} - {"embed_timeout_seconds"}
+    assert "ollama_base_url" not in RagMcpConfig.model_fields
+
+
+def test_build_embedding_client_uses_recorded_identity():
     seen = []
 
     def handler(request):
-        body = json.loads(request.content)
-        seen.append((body, request.headers.get("Authorization")))
-        return response(
-            request, {"data": [{"index": i, "embedding": [float(i + 1)]} for i in reversed(range(len(body["input"])))]}
-        )
+        seen.append((str(request.url), json.loads(request.content)))
+        return response(request, {"embeddings": [[0.5, 0.25, 0.125]]})
 
-    client = OpenAICompatibleEmbeddingClient(
-        "http://127.0.0.1/v1/", "m", batch_size=2, dimensions=3, transport=httpx.MockTransport(handler)
-    )
-    assert client.embed_texts(["a", "b", "c"]) == [[1.0], [2.0], [1.0]]
-    assert [item[0]["input"] for item in seen] == [["a", "b"], ["c"]]
-    assert all(item[0]["dimensions"] == 3 and item[1] is None for item in seen)
+    identity = EmbeddingIdentity.model_validate(embedding_config())
+    client = build_embedding_client(identity, timeout_seconds=5, transport=httpx.MockTransport(handler))
+    assert client.embed_query("query") == [0.5, 0.25, 0.125]
+    assert seen == [(f"{BASE_URL}/api/embed", {"model": MODEL_NAME, "input": ["query"]})]
+    assert client.http.timeout.read == 5
 
 
-@pytest.mark.parametrize("index", [True, False])
-def test_openai_embedding_rejects_bool_indexes(index):
-    client = OpenAICompatibleEmbeddingClient(
-        "http://localhost",
-        "m",
-        transport=httpx.MockTransport(lambda r: response(r, {"data": [{"index": index, "embedding": [1]}]})),
-    )
+def test_build_embedding_client_rejects_unsupported_provider():
+    identity = EmbeddingIdentity.model_validate(embedding_config(provider="openai_compatible"))
     with pytest.raises(RagProjectionError) as error:
-        client.embed_texts(["x"])
+        build_embedding_client(identity, timeout_seconds=5)
     assert error.value.code == "rag_embedding_unavailable"
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
-def test_openai_embedding_rejects_nonfinite_vectors(value):
-    client = OpenAICompatibleEmbeddingClient(
-        "http://localhost",
-        "m",
-        transport=httpx.MockTransport(lambda r: response(r, {"data": [{"index": 0, "embedding": [value]}]})),
+def tags_client(model, payload=None, status=200):
+    body = payload if payload is not None else {"models": [
+        {"name": "other:latest", "digest": "x" * 64},
+        {"name": "m:latest", "digest": "a" * 64},
+        {"name": "m:latest", "digest": "b" * 64},
+    ]}
+    return OllamaEmbeddingClient(
+        "http://localhost:11434", model, transport=httpx.MockTransport(lambda r: response(r, body, status))
     )
+
+
+def test_verify_model_digest_accepts_exact_or_latest_name_first_match():
+    tags_client("m").verify_model_digest("a" * 64)
+    tags_client("m:latest").verify_model_digest("a" * 64)
+
+
+@pytest.mark.parametrize(
+    ("client", "expected_digest", "code"),
+    [
+        pytest.param(tags_client("m"), "b" * 64, "rag_embedding_changed", id="digest-differs-from-first-match"),
+        pytest.param(tags_client("missing"), "a" * 64, "rag_embedding_unavailable", id="model-not-installed"),
+        pytest.param(tags_client("m", {"models": "broken"}), "a" * 64, "rag_embedding_unavailable", id="bad-list"),
+        pytest.param(tags_client("m", {}), "a" * 64, "rag_embedding_unavailable", id="no-models-key"),
+        pytest.param(tags_client("m", {}, 503), "a" * 64, "rag_embedding_unavailable", id="http-error"),
+    ],
+)
+def test_verify_model_digest_fails_closed(client, expected_digest, code):
     with pytest.raises(RagProjectionError) as error:
-        client.embed_query("x")
-    assert error.value.code == "rag_embedding_unavailable"
+        client.verify_model_digest(expected_digest)
+    assert error.value.code == code
 
 
 def test_ollama_embedding_success_and_error_mapping():
