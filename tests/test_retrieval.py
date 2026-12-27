@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import chromadb
 import pytest
+from chromadb.config import Settings
 from factories import DIMENSION, MODEL_DIGEST, MODEL_NAME, embedding_config, make_artifact
 from factories import make_snapshot as build_snapshot
 
@@ -117,6 +119,20 @@ def config() -> RagMcpConfig:
     return RagMcpConfig(owner_id=OWNER)
 
 
+def test_default_service_opens_configured_chroma_store(tmp_path):
+    chromadb.PersistentClient(path=str(tmp_path), settings=Settings(anonymized_telemetry=False))
+    service = HybridRagService(RagMcpConfig(owner_id=OWNER, chroma_persist_directory=str(tmp_path)))
+    assert service.chroma_reader.persist_directory == tmp_path.resolve()
+
+
+def test_default_service_does_not_initialize_missing_store(tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(RagProjectionError) as failure:
+        HybridRagService(RagMcpConfig(owner_id=OWNER, chroma_persist_directory=str(missing)))
+    assert failure.value.code == "chroma_path_required"
+    assert not missing.exists()
+
+
 def test_hybrid_fusion_and_deterministic_tie_order(config):
     chroma = Chroma([
         make_hit("中文检索文档", "doc-b", 0.5),
@@ -207,7 +223,7 @@ def test_query_embedding_uses_recorded_identity_and_live_digest(config):
     ).search("query", use_bm25=False)
     assert response.status == "ready"
     assert [identity.model_name for identity in embed.identities] == [MODEL_NAME]
-    assert embed.verified == [MODEL_DIGEST]
+    assert embed.verified == [MODEL_DIGEST, MODEL_DIGEST]
 
 
 def test_embedding_client_is_reused_but_digest_checked_every_query(config):
@@ -216,7 +232,22 @@ def test_embedding_client_is_reused_but_digest_checked_every_query(config):
     service.search("first", use_bm25=False)
     service.search("second", use_bm25=False)
     assert len(embed.identities) == 1
-    assert embed.verified == [MODEL_DIGEST, MODEL_DIGEST]
+    assert embed.verified == [MODEL_DIGEST] * 4
+
+
+def test_model_replaced_during_embedding_discards_same_width_vector(config):
+    class ReplacedModel(Embed):
+        def embed_query(self, text):
+            self.verify_error = RagProjectionError("rag_embedding_changed")
+            return super().embed_query(text)
+
+    chroma = Chroma()
+    embed = ReplacedModel()
+    response = HybridRagService(
+        config, sql_reader=Sql(), chroma_reader=chroma, embedding_client_factory=embed.factory
+    ).search("query")
+    assert response.degraded_reason == "rag_embedding_changed"
+    assert response.hits == [] and chroma.queries == 0
 
 
 @pytest.mark.parametrize("code", ["rag_embedding_changed", "rag_embedding_unavailable"])

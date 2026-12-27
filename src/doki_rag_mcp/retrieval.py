@@ -52,7 +52,13 @@ class HybridRagService:
     ) -> None:
         self.config = config
         self.sql_reader = sql_reader or SqlSnapshotReader(config)
-        self.chroma_reader = chroma_reader or ChromaReadOnlyReader(config)
+        if chroma_reader is None:
+            directory = config.require_chroma_path()
+            # PersistentClient would initialize an empty store on a mistyped path.
+            if not (directory / "chroma.sqlite3").is_file():
+                raise RagProjectionError("chroma_path_required", "Expected an existing Chroma projection")
+            chroma_reader = ChromaReadOnlyReader(directory)
+        self.chroma_reader = chroma_reader
         self.embedding_client_factory = embedding_client_factory or (
             lambda identity: build_embedding_client(identity, timeout_seconds=config.embed_timeout_seconds)
         )
@@ -69,11 +75,12 @@ class HybridRagService:
 
     def _embed_query(self, identity: EmbeddingIdentity, text: str) -> list[float]:
         client = self._embedding_client(identity)
-        # Re-checked on every query so a re-pulled or replaced model with the same name fails closed.
+        # The tag may be replaced by a same-width model while Ollama embeds the query.
         client.verify_model_digest(identity.model_digest)
         vector = client.embed_query(text)
         if len(vector) != identity.dimension:
             raise RagProjectionError("rag_embedding_dimension_mismatch", "Query vector length differs from dimension")
+        client.verify_model_digest(identity.model_digest)
         return vector
 
     @staticmethod
