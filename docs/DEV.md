@@ -85,7 +85,7 @@ doki-rag-mcp/
 | `MYSQL_USER` | `root` | 建议配置仅具 `SELECT` 权限的只读账号 |
 | `MYSQL_PASSWORD` | *(必填)* | 数据库密码 |
 | `MYSQL_DATABASE` | `doki_assistant` | 数据库名 |
-| `DOKI_CHROMA_PERSIST_DIRECTORY` | *(必填)* | Chroma 投影持久化目录（与 Doki `E5_CHROMA_PERSIST_DIRECTORY` 对齐） |
+| `DOKI_CHROMA_PERSIST_DIRECTORY` | *(必填)* | 指向 Doki 已构建的 Chroma 投影目录（与 `E5_CHROMA_PERSIST_DIRECTORY` 对齐）。启动时检查 `chroma.sqlite3`，避免路径错误时初始化空库。 |
 | `DOKI_RAG_EMBED_TIMEOUT_SECONDS` | `120` | 查询 Embedding 与 Ollama digest 校验的请求超时 |
 | `LLM_TYPE` | `OPENAI_COMPATIBLE` | 仅 `use_hyde=true` 或 `rag_search_and_summarize` 时使用 |
 | `OPENAI_COMPATIBLE_BASE_URL` | `http://127.0.0.1:8088/v1` | 摘要 / HyDE 模型地址 |
@@ -140,7 +140,7 @@ doki-rag-mcp/
 - 检索流程：
   1. `sql_snapshot.read_snapshot(owner)` → 获取活跃 `artifacts` 与 `query_config`；
   2. 若 `use_hyde=true`：调用 LLM 生成假设文档作为 `retrieval_query`；
-  3. `resolve_embedding_identity(snapshot)` 校验建库记录（空索引也执行）；有切片时先 `verify_model_digest`，再计算 `retrieval_query` 的向量，并检查长度等于记录的 `dimension`；
+  3. `resolve_embedding_identity(snapshot)` 校验建库记录（空索引也执行）。有切片时，在生成查询向量前后分别调用 `verify_model_digest`，并检查向量长度等于记录的 `dimension`。若请求期间同名模型被替换，丢弃向量并返回 `rag_embedding_changed`。
   4. 按 `include_notes` 与 `source_ids` 过滤，对每个活跃集合执行 Chroma 向量 Top-`3*top_k` 召回；
   5. 若 `use_bm25=true`：对当前 owner 授权切片做 BM25 词法打分，按 `vector_weight * vector_score + (1 - vector_weight) * bm25_score` 融合；
   6. 若 `use_rerank=true`：调用懒加载 Reranker 对候选 Top-`3*top_k` 精排；
